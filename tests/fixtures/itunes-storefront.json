@@ -1,0 +1,23 @@
+{
+  "resultCount": 2,
+  "results": [
+    {
+      "kind": "mac-software",
+      "trackName": "Xcode",
+      "bundleId": "com.apple.dt.Xcode",
+      "version": "27.1",
+      "minimumOsVersion": "26.6",
+      "currentVersionReleaseDate": "2026-10-15T20:22:08Z",
+      "releaseNotes": "Fixes. The \"version\" key in notes must not confuse parsing."
+    },
+    {
+      "kind": "mac-software",
+      "trackName": "Microsoft Word",
+      "bundleId": "com.microsoft.Word",
+      "version": "16.114.1",
+      "minimumOsVersion": "14.0",
+      "currentVersionReleaseDate": "2026-10-22T15:18:37Z",
+      "releaseNotes": "Fixes. The \"version\" key in notes must not confuse parsing."
+    }
+  ]
+}

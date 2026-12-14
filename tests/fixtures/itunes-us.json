@@ -1,0 +1,13 @@
+{
+  "resultCount": 1,
+  "results": [
+    {
+      "kind": "mac-software",
+      "trackName": "Slack for Desktop",
+      "bundleId": "com.tinyspeck.slackmacgap",
+      "version": "4.52.182",
+      "minimumOsVersion": "13.0",
+      "currentVersionReleaseDate": "2026-10-21T14:18:23Z"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "eslint": {"current": "8.57.0", "wanted": "9.1.0", "latest": "9.1.0", "dependent": "global", "location": "/usr/local/lib/node_modules/eslint"},
+  "my-linked-tool": {"current": "0.1.0", "wanted": "0.1.0", "latest": "1.0.0", "dependent": "global", "location": "/usr/local/lib/node_modules/my-linked-tool"},
+  "npm": {"current": "10.8.0", "wanted": "11.0.0", "latest": "11.0.0", "dependent": "global", "location": "/usr/local/lib/node_modules/npm"},
+  "@scope/cli": {"current": "1.0.0", "wanted": "2.0.0", "latest": "2.0.0", "dependent": "global", "location": "/usr/local/lib/node_modules/@scope/cli"}
+}

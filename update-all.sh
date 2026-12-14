@@ -6,34 +6,51 @@
 #        - brew update
 #        - (optional) brew bundle (install missing items from a Brewfile)
 #        - (optional) ensure specific casks are installed (and optionally "adopt" existing /Applications apps)
-#        - upgrade formulae
+#        - upgrade formulae (brew upgrade --formula; plain "brew upgrade" also upgrades casks)
 #        - upgrade casks (greedy mode configurable: latest|all|off)
 #        - cleanup
 #        - (optional) doctor
-#   2) npm globals: force @latest for all top-level global packages
+#   2) npm globals: update outdated top-level global packages to @latest (skips npm-linked ones)
 #   3) App Store: check-only. Enumerates apps with a _MASReceipt and compares local
 #      versions against the iTunes Lookup API (mas-independent; 'mas upgrade' is
 #      unreliable on recent macOS). Optionally opens the App Store Updates page.
 #   4) (optional) Self-updaters: detect Sparkle/Squirrel apps, check their appcast
 #      feeds for newer versions, and report apps that must be opened to update.
 #   5) (optional) Inventory /Applications and suggest matching brew casks for unmanaged apps
+#   6) (opt-in, --with macos) macOS system updates: check-only 'softwareupdate --list'
+#   7) Optional user-level managers and MacPorts checks (see --help).
 #
 # Design goals:
 # - Works on macOS default /bin/bash (bash 3.2).
 # - No sudo (to avoid repeated prompts and system-level side effects).
 # - Robust logging to a timestamped logfile.
 # - Continue on failures and report a clear summary at the end.
+#
+# The script can be sourced (e.g. by the bats tests in tests/) without side
+# effects: everything that runs happens in main(), called at the bottom.
 
-set -u
-set -o pipefail
-# Intentionally not using `set -e`.
-
+VERSION=0.1.0
+START_SECONDS=$SECONDS
 SCRIPT_NAME="$(basename "$0")"
 START_TS="$(date '+%Y-%m-%d_%H-%M-%S')"
 LOG_DIR="${HOME}/Library/Logs/update-all"
 LOG_FILE="${LOG_DIR}/update-all_${START_TS}.log"
 
 DRY_RUN=0
+CHECK_ONLY=0
+SHOW_HISTORY=0
+RETRIES=0
+EXCLUDE_CASKS=""
+SKIP_RUNNING=0
+NO_MAJOR=0
+NO_CLEANUP=0
+COMPACT=0
+ITEMS=""
+ITEM_LINES=""
+UPDATED=0
+PENDING=0
+FAILED=0
+SKIPPED=0
 QUIET=0
 RUN_BREW_DOCTOR=0
 RUN_NPM_FUND=0
@@ -47,6 +64,7 @@ REPAIR_CASK_DRIFT=0
 RUN_INVENTORY=0
 RUN_SUGGEST_CASKS=0
 SUGGEST_LIMIT=30
+KEEP_LOGS_DAYS=30
 
 # Cask greedy mode: latest (--greedy-latest), all (--greedy), off (no flag).
 # Default 'latest': auto-updating casks (Chrome, etc.) update themselves and are
@@ -57,6 +75,8 @@ OPEN_SELF_UPDATERS=0
 OPEN_APPSTORE=0
 ONLY_SECTIONS=""
 SKIP_SECTIONS=""
+WITH_SECTIONS=""
+OPEN_SOFTWARE_UPDATE=0
 JSON_OUTPUT=0
 NOTIFY=0
 
@@ -67,6 +87,17 @@ STATUS_NPM="SKIPPED"
 STATUS_MAS="SKIPPED"
 STATUS_SELFUPDATE="SKIPPED"
 STATUS_INVENTORY="SKIPPED"
+STATUS_MACOS="SKIPPED"
+STATUS_PIPX="SKIPPED"
+STATUS_UV="SKIPPED"
+STATUS_RUSTUP="SKIPPED"
+STATUS_BUN="SKIPPED"
+STATUS_PNPM="SKIPPED"
+STATUS_MISE="SKIPPED"
+STATUS_FISH="SKIPPED"
+STATUS_VSCODE="SKIPPED"
+STATUS_OMZ="SKIPPED"
+STATUS_MACPORTS="SKIPPED"
 
 MAS_OUTDATED_COUNT=0
 APPSTORE_STALE_LOOKUP_COUNT=0
@@ -75,16 +106,24 @@ SELF_UNKNOWN_COUNT=0
 CASK_DRIFT_DETECTED=0
 CASK_DRIFT_REPAIRED=0
 CASK_DRIFT_FAILED=0
+MACOS_UPDATES_COUNT=0
 
-mkdir -p "$LOG_DIR" 2>/dev/null || true
-touch "$LOG_FILE" 2>/dev/null || true
+# Default options read from the config file (see load_config).
+CONFIG_FILE=""
+CONFIG_ARGS=()
+
+# Filled once by main(); see brew_prefix.
+BREW_PREFIX=""
+# Running macOS version (sw_vers), filled by main(); used to skip appcast items
+# that require a newer macOS.
+MACOS_VERSION=""
 
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
 log() {
   local msg="$*"
   printf "[%s] %s\n" "$(ts)" "$msg" >> "$LOG_FILE"
-  if [[ "$QUIET" -eq 0 ]]; then
+  if [[ "$QUIET" -eq 0 && "$COMPACT" -eq 0 ]]; then
     printf "%s\n" "$msg"
   fi
 }
@@ -101,29 +140,44 @@ trim() {
   printf "%s" "$s"
 }
 
-run_cmd() {
-  # Usage: run_cmd "Description" cmd arg1 arg2 ...
-  local desc="$1"; shift
-  local rc=0
+# Discard partial output from failed attempts.
+query() {
+  local attempt=0 out rc
+  while :; do
+    if out="$("$@" 2>>"$LOG_FILE")"; then
+      printf '%s' "$out"
+      return 0
+    else
+      rc=$?
+    fi
+    [[ "$attempt" -lt "$RETRIES" ]] || return "$rc"
+    attempt=$((attempt + 1))
+    log "Retry $attempt/$RETRIES: $1 (exit $rc)" >&2
+  done
+}
 
+run_cmd() {
+  local desc="$1" rc attempt=0
+  shift
   hr
   log "$desc"
   log "CMD: $*"
-
-  if [[ "$DRY_RUN" -eq 1 ]]; then
+  if [[ "$DRY_RUN" = 1 ]]; then
     log "DRY-RUN: command not executed."
     return 0
   fi
-
-  if [[ "$QUIET" -eq 1 ]]; then
-    "$@" >>"$LOG_FILE" 2>&1
-    rc=$?
-  else
-    "$@" 2>&1 | tee -a "$LOG_FILE"
-    rc="${PIPESTATUS[0]:-0}"
-  fi
-
-  return "$rc"
+  while :; do
+    rc=0
+    if [[ "$COMPACT" = 1 && "$QUIET" = 0 && -t 1 ]]; then printf '  %s…\n' "$desc"; fi
+    if [[ "$QUIET" = 1 || "$COMPACT" = 1 ]]; then
+      "$@" >>"$LOG_FILE" 2>&1 || rc=$?
+    else
+      "$@" 2>&1 | tee -a "$LOG_FILE" || rc="${PIPESTATUS[0]}"
+    fi
+    [[ "$rc" != 0 && "$attempt" -lt "$RETRIES" ]] || return "$rc"
+    attempt=$((attempt + 1))
+    log "Retry $attempt/$RETRIES: $desc (exit $rc)"
+  done
 }
 
 usage() {
@@ -131,20 +185,31 @@ usage() {
 Usage: $SCRIPT_NAME [options]
 
 Core options:
-  --dry-run                 Print what would run, but do not execute commands
+  --dry-run                 Preview commands without applying updates
+  --check-only              Query available updates without installing or opening apps
+  --version                 Show script version
+  --history                 Read retained summaries (supports --json)
+  --retry N                 Retry failed commands N extra times (default: 0)
+  --no-major                Skip npm packages whose latest version changes major
   --quiet                   Minimal console output (still logs to file)
   --doctor                  Run 'brew doctor' (off by default)
   --fund                    Run 'npm fund' at the end of npm section (off by default)
-  --only CSV                Run only these sections (brew,npm,mas,selfupdate,inventory)
+  --only CSV                Run only these sections ($ALL_SECTIONS)
   --skip CSV                Skip these sections (same names as --only)
+  --with CSV                Also run these opt-in sections ($OPTIN_SECTIONS)
   --json                    Print a machine-readable JSON summary to stdout at the end
   --notify                  Show a macOS notification with the summary when finished
+  --keep-logs-days N        Delete update-all logs older than N days (default: $KEEP_LOGS_DAYS; 0 keeps all)
+  --no-config               Ignore the config file ($(config_file_path))
 
 Homebrew coverage boosters:
+  --exclude-casks CSV       Skip these casks during ensure, upgrade and repair
+  --skip-running            Skip running cask apps and self-updater launches
+  --no-cleanup              Skip brew cleanup and disable automatic cleanup
   --bundle                  If a Brewfile is found (or provided), run 'brew bundle' to install missing items
   --brewfile PATH           Explicit Brewfile path (used with --bundle)
   --ensure-casks CSV        Ensure these casks are installed (comma-separated), e.g. "dropbox,github,whatsapp"
-  --adopt-casks             When ensuring casks, use '--force' if needed to overwrite existing /Applications apps
+  --adopt-casks             When ensuring casks, use 'brew install --cask --adopt' to take over identical existing apps
   --repair-cask-drift       Reinstall installed casks when Homebrew's version is newer than the actual .app bundle
   --greedy-mode MODE        Cask greedy mode: latest (default; --greedy-latest), all (--greedy), off
 
@@ -153,12 +218,19 @@ App Store / self-updaters:
   --check-self-updaters     Detect Sparkle/Squirrel self-updating apps and check their feeds for updates
   --open-self-updaters      Open outdated self-updating apps so their built-in updaters can run (implies --check-self-updaters)
 
+macOS system updates (opt-in: --with macos):
+  --open-software-update    If macOS updates are available, open System Settings > Software Update
+
 Inventory / suggestions:
   --inventory               List apps in /Applications and ~/Applications and classify (MAS / brew-cask / self-updater / unmanaged)
   --suggest-casks           (Requires --inventory) For unmanaged apps, try 'brew search --cask' and suggest candidates
   --suggest-limit N         Max unmanaged apps to query for suggestions (default: $SUGGEST_LIMIT)
 
   -h, --help                Show help
+
+Config file (optional; default options, one per line, e.g. "--greedy-mode off";
+command-line options override it):
+  $(config_file_path)
 
 Log file:
   $LOG_FILE
@@ -172,57 +244,166 @@ Examples:
   ./$SCRIPT_NAME --inventory --suggest-casks
   ./$SCRIPT_NAME --check-self-updaters --open-appstore
   ./$SCRIPT_NAME --only brew,npm
+  ./$SCRIPT_NAME --with macos
+  ./$SCRIPT_NAME --with pipx,uv,rustup
+  ./$SCRIPT_NAME --only brew,npm --check-only --json
+  ./$SCRIPT_NAME --with bun,pnpm,mise,fish,vscode,omz,macports
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --dry-run) DRY_RUN=1; shift ;;
-    --quiet) QUIET=1; shift ;;
-    --doctor) RUN_BREW_DOCTOR=1; shift ;;
-    --fund) RUN_NPM_FUND=1; shift ;;
+config_file_path() {
+  printf "%s/update-all/config" "${XDG_CONFIG_HOME:-$HOME/.config}"
+}
 
-    --bundle) RUN_BREW_BUNDLE=1; shift ;;
-    --brewfile) BREWFILE_PATH="${2:-}"; shift 2 ;;
-    --ensure-casks) ENSURE_CASKS_CSV="${2:-}"; shift 2 ;;
-    --adopt-casks) ADOPT_CASKS=1; shift ;;
-    --repair-cask-drift) REPAIR_CASK_DRIFT=1; shift ;;
+load_config() {
+  # Usage: load_config "$@" -- read default options from the config file into
+  # CONFIG_ARGS, unless --no-config is among the arguments. Each non-blank line
+  # that does not start with '#' is an option, optionally followed by its value
+  # (the rest of the line, so values may contain spaces; a leading ~/ is
+  # expanded). The file is parsed, never sourced.
+  CONFIG_FILE=""
+  CONFIG_ARGS=()
+  local a
+  for a in "$@"; do
+    [[ "$a" == "--no-config" ]] && return 0
+  done
+  local file line opt val
+  file="$(config_file_path)"
+  [[ -f "$file" ]] || return 0
+  CONFIG_FILE="$file"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="$(trim "$line")"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    opt="${line%%[[:space:]]*}"
+    val="$(trim "${line#"$opt"}")"
+    CONFIG_ARGS+=("$opt")
+    if [[ -n "$val" ]]; then
+      [[ "$val" == \~/* ]] && val="${HOME}/${val#\~/}"
+      CONFIG_ARGS+=("$val")
+    fi
+  done < "$file"
+}
 
-    --inventory) RUN_INVENTORY=1; shift ;;
-    --suggest-casks) RUN_SUGGEST_CASKS=1; shift ;;
-    --suggest-limit) SUGGEST_LIMIT="${2:-30}"; shift 2 ;;
+OPTIN_SECTIONS="macos,pipx,uv,rustup,bun,pnpm,mise,fish,vscode,omz,macports"
+ALL_SECTIONS="brew,npm,mas,selfupdate,inventory,$OPTIN_SECTIONS"
 
-    --only) ONLY_SECTIONS="${2:-}"; shift 2 ;;
-    --skip) SKIP_SECTIONS="${2:-}"; shift 2 ;;
-    --json) JSON_OUTPUT=1; shift ;;
-    --notify) NOTIFY=1; shift ;;
-    --greedy-mode)
-      GREEDY_MODE="${2:-}"
-      case "$GREEDY_MODE" in
-        all|latest|off) ;;
-        *) printf "Invalid --greedy-mode: '%s' (use: latest, all, off)\n" "$GREEDY_MODE"; exit 2 ;;
-      esac
-      shift 2 ;;
-    --open-appstore) OPEN_APPSTORE=1; shift ;;
-    --check-self-updaters) RUN_SELF_UPDATERS=1; shift ;;
-    --open-self-updaters) RUN_SELF_UPDATERS=1; OPEN_SELF_UPDATERS=1; shift ;;
+die_usage() {
+  # The log file does not exist yet while parsing, so report on stderr.
+  printf "%s\n" "$1" >&2
+  usage >&2
+  exit 2
+}
 
-    -h|--help) usage; exit 0 ;;
-    *)
-      hr
-      log "Unknown option: $1"
-      hr
-      usage
-      exit 2
-      ;;
-  esac
-done
+require_value() {
+  [[ -n "${2:-}" && "$2" != -* && "${2//[[:space:],]/}" != "" ]] || die_usage "Missing value for $1"
+}
 
-hr
-log "$SCRIPT_NAME started at $START_TS"
-log "Log file: $LOG_FILE"
-log "Options: dry-run=$DRY_RUN quiet=$QUIET doctor=$RUN_BREW_DOCTOR fund=$RUN_NPM_FUND bundle=$RUN_BREW_BUNDLE ensure-casks='${ENSURE_CASKS_CSV}' adopt-casks=$ADOPT_CASKS repair-cask-drift=$REPAIR_CASK_DRIFT inventory=$RUN_INVENTORY suggest-casks=$RUN_SUGGEST_CASKS greedy-mode=$GREEDY_MODE self-updaters=$RUN_SELF_UPDATERS only='${ONLY_SECTIONS}' skip='${SKIP_SECTIONS}'"
-hr
+csv_has() {
+  # Usage: csv_has <csv> <name>  (whitespace around entries is ignored)
+  local csv=",${1//[[:space:]]/},"
+  [[ "$csv" == *",${2},"* ]]
+}
+
+validate_sections() {
+  # Usage: validate_sections <option> <csv> <valid csv>
+  local opt="$1" valid="$3" s
+  [[ -n "$2" ]] || return 0
+  [[ "${2//[[:space:]]/}," != *,,* ]] || die_usage "Empty entry in $opt"
+  local -a names
+  IFS=, read -r -a names <<< "$2"
+  for s in ${names[@]+"${names[@]}"}; do
+    s="$(trim "$s")"
+    [[ -n "$s" ]] || die_usage "Empty entry in $opt"
+    csv_has "$valid" "$s" || die_usage "Unknown section '$s' in $opt (valid: $valid)"
+  done
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dry-run) DRY_RUN=1; shift ;;
+      --check-only) CHECK_ONLY=1; shift ;;
+      --version) printf '%s\n' "$VERSION"; exit 0 ;;
+      --history) SHOW_HISTORY=1; shift ;;
+      --no-major) NO_MAJOR=1; shift ;;
+      --skip-running) SKIP_RUNNING=1; shift ;;
+      --no-cleanup) NO_CLEANUP=1; shift ;;
+      --exclude-casks) require_value "$1" "${2:-}"; EXCLUDE_CASKS="$2"; shift 2 ;;
+      --retry)
+        require_value "$1" "${2:-}"
+        [[ "$2" =~ ^[0-9]{1,3}$ ]] || die_usage "Invalid --retry: '$2' (expected 0-999)"
+        RETRIES=$((10#$2))
+        shift 2 ;;
+      --quiet) QUIET=1; shift ;;
+      --doctor) RUN_BREW_DOCTOR=1; shift ;;
+      --fund) RUN_NPM_FUND=1; shift ;;
+
+      --bundle) RUN_BREW_BUNDLE=1; shift ;;
+      --brewfile) require_value "$1" "${2:-}"; BREWFILE_PATH="$2"; shift 2 ;;
+      --ensure-casks) require_value "$1" "${2:-}"; ENSURE_CASKS_CSV="$2"; shift 2 ;;
+      --adopt-casks) ADOPT_CASKS=1; shift ;;
+      --repair-cask-drift) REPAIR_CASK_DRIFT=1; shift ;;
+
+      --inventory) RUN_INVENTORY=1; shift ;;
+      --suggest-casks) RUN_SUGGEST_CASKS=1; shift ;;
+      --suggest-limit)
+        require_value "$1" "${2:-}"
+        case "$2" in
+          ''|*[!0-9]*) die_usage "Invalid --suggest-limit: '$2' (expected a non-negative integer)" ;;
+        esac
+        SUGGEST_LIMIT=$((10#$2))
+        shift 2 ;;
+
+      --only) require_value "$1" "${2:-}"; ONLY_SECTIONS="$2"; shift 2 ;;
+      --skip) require_value "$1" "${2:-}"; SKIP_SECTIONS="$2"; shift 2 ;;
+      --with) require_value "$1" "${2:-}"; WITH_SECTIONS="$2"; shift 2 ;;
+      --open-software-update) OPEN_SOFTWARE_UPDATE=1; shift ;;
+      --json) JSON_OUTPUT=1; shift ;;
+      --no-config) shift ;;  # handled by load_config
+      --keep-logs-days)
+        require_value "$1" "${2:-}"
+        case "$2" in
+          ''|*[!0-9]*) die_usage "Invalid --keep-logs-days: '$2' (expected a non-negative integer)" ;;
+        esac
+        KEEP_LOGS_DAYS=$((10#$2))
+        shift 2 ;;
+      --notify) NOTIFY=1; shift ;;
+      --greedy-mode)
+        require_value "$1" "${2:-}"
+        GREEDY_MODE="$2"
+        case "$GREEDY_MODE" in
+          all|latest|off) ;;
+          *) die_usage "Invalid --greedy-mode: '$GREEDY_MODE' (use: latest, all, off)" ;;
+        esac
+        shift 2 ;;
+      --open-appstore) OPEN_APPSTORE=1; shift ;;
+      --check-self-updaters) RUN_SELF_UPDATERS=1; shift ;;
+      --open-self-updaters) RUN_SELF_UPDATERS=1; OPEN_SELF_UPDATERS=1; shift ;;
+
+      -h|--help) usage; exit 0 ;;
+      *) die_usage "Unknown option: $1" ;;
+    esac
+  done
+
+  validate_sections --only "$ONLY_SECTIONS" "$ALL_SECTIONS"
+  validate_sections --skip "$SKIP_SECTIONS" "$ALL_SECTIONS"
+  validate_sections --with "$WITH_SECTIONS" "$OPTIN_SECTIONS"
+  if csv_has "$ONLY_SECTIONS" inventory; then RUN_INVENTORY=1; fi
+  if csv_has "$ONLY_SECTIONS" selfupdate; then RUN_SELF_UPDATERS=1; fi
+  if [[ "$EXCLUDE_CASKS" == */* ]]; then die_usage "Use bare cask names in --exclude-casks"; fi
+  if [[ "$RUN_BREW_BUNDLE" = 1 && ( -n "$EXCLUDE_CASKS" || "$SKIP_RUNNING" = 1 ) && "$CHECK_ONLY" = 0 ]]; then
+    die_usage "--bundle cannot enforce --exclude-casks or --skip-running"
+  fi
+}
+
+prune_old_logs() {
+  [[ "$KEEP_LOGS_DAYS" -eq 0 ]] && return 0
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "DRY-RUN: would delete update-all logs older than $KEEP_LOGS_DAYS days in $LOG_DIR."
+    return 0
+  fi
+  find "$LOG_DIR" -maxdepth 1 -type f -name 'update-all_*.log' -mtime +"$KEEP_LOGS_DAYS" -delete 2>/dev/null || true
+}
 
 ########################################
 # Lock file (prevent concurrent runs) + keep the Mac awake
@@ -234,13 +415,13 @@ acquire_lock() {
     local old_pid
     old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
     if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
-      log "Another $SCRIPT_NAME run (pid $old_pid) is in progress. Exiting."
+      COMPACT=0 log "Another $SCRIPT_NAME run (pid $old_pid) is in progress. Exiting."
       exit 3
     fi
     log "Removing stale lock left by pid '${old_pid:-unknown}'."
     rm -rf "$LOCK_DIR"
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-      log "Could not acquire lock at $LOCK_DIR. Exiting."
+      COMPACT=0 log "Could not acquire lock at $LOCK_DIR. Exiting."
       exit 3
     fi
   fi
@@ -248,28 +429,19 @@ acquire_lock() {
   trap 'rm -rf "$LOCK_DIR"' EXIT
 }
 
-acquire_lock
-
-# Prevent idle sleep while updates run; caffeinate exits when this script does.
-if have_cmd caffeinate && [[ "$DRY_RUN" -eq 0 ]]; then
-  caffeinate -i -w $$ &
-  log "caffeinate: preventing idle sleep for the duration of this run."
-fi
-
 ########################################
 # Shared helpers: sections, versions, bundle metadata
 ########################################
 section_enabled() {
-  # Usage: section_enabled <brew|npm|mas|selfupdate|inventory>
+  # Usage: section_enabled <name from ALL_SECTIONS>
   local name="$1"
-  local csv
   if [[ -n "${ONLY_SECTIONS//[[:space:]]/}" ]]; then
-    csv=",${ONLY_SECTIONS// /},"
-    [[ "$csv" == *",${name},"* ]] || return 1
+    csv_has "$ONLY_SECTIONS" "$name" || csv_has "$WITH_SECTIONS" "$name" || return 1
+  elif csv_has "$OPTIN_SECTIONS" "$name"; then
+    csv_has "$WITH_SECTIONS" "$name" || return 1
   fi
   if [[ -n "${SKIP_SECTIONS//[[:space:]]/}" ]]; then
-    csv=",${SKIP_SECTIONS// /},"
-    [[ "$csv" == *",${name},"* ]] && return 1
+    csv_has "$SKIP_SECTIONS" "$name" && return 1
   fi
   return 0
 }
@@ -288,6 +460,37 @@ ver_comparable() {
   # Both versions must start with a digit for sort -V to mean anything
   # (guards against formats like 'Build 5898' vs '2025.9.2').
   printf "%s" "$1" | grep -qE '^[0-9]' && printf "%s" "$2" | grep -qE '^[0-9]'
+}
+
+list_apps() {
+  # Top-level .app bundles in /Applications and ~/Applications, sorted, one per line.
+  find /Applications "${HOME}/Applications" -maxdepth 1 -type d -name "*.app" 2>/dev/null | sort
+}
+
+cask_latest_version_dir() {
+  # Name of the most recently modified version dir in a Caskroom/<cask> dir
+  # (the glob skips .metadata).
+  local d latest=""
+  for d in "$1"/*/; do
+    [[ -d "$d" ]] || continue
+    d="${d%/}"
+    if [[ -z "$latest" || "$d" -nt "$latest" ]]; then
+      latest="$d"
+    fi
+  done
+  [[ -n "$latest" ]] && printf "%s" "${latest##*/}"
+  return 0
+}
+
+regex_escape() {
+  # Escape ERE metacharacters so a literal string can be used as a regex.
+  printf "%s" "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'
+}
+
+app_is_running() {
+  # Usage: app_is_running "Name.app" -- true if a process runs from that bundle.
+  # pgrep -f takes a regex, so names like "Foo (Beta)+.app" must be escaped.
+  pgrep -qf "$(regex_escape "$1/Contents/MacOS")" 2>/dev/null
 }
 
 get_bundle_id() {
@@ -329,11 +532,6 @@ detect_brewfile() {
   [[ -n "$f" ]] && printf "%s" "$f"
 }
 
-brew_outdated_formulae() {
-  # Best-effort across brew versions
-  brew outdated --formula 2>/dev/null || brew outdated --formulae 2>/dev/null || brew outdated 2>/dev/null || true
-}
-
 brew_greedy_args() {
   # Echo the greedy flag for the configured mode (empty for 'off').
   case "$GREEDY_MODE" in
@@ -341,52 +539,6 @@ brew_greedy_args() {
     latest) printf -- "--greedy-latest" ;;
     *) printf "" ;;
   esac
-}
-
-brew_outdated_casks() {
-  # Best-effort across brew versions
-  case "$GREEDY_MODE" in
-    all)
-      brew outdated --cask --greedy 2>/dev/null \
-        || brew outdated --cask 2>/dev/null \
-        || true ;;
-    latest)
-      brew outdated --cask --greedy-latest 2>/dev/null \
-        || brew outdated --cask --greedy 2>/dev/null \
-        || brew outdated --cask 2>/dev/null \
-        || true ;;
-    *)
-      brew outdated --cask 2>/dev/null || true ;;
-  esac
-}
-
-warn_running_cask_apps() {
-  # Upgrading a cask while its app is running can leave the app broken until relaunch.
-  local list
-  list="$(brew_outdated_casks)"
-  [[ -z "${list//[[:space:]]/}" ]] && return 0
-
-  local prefix caskroom
-  prefix="$(brew_prefix)"
-  caskroom="$prefix/Caskroom"
-  [[ -d "$caskroom" ]] || return 0
-
-  local c cdir ver ap name
-  while IFS= read -r c; do
-    c="$(trim "${c%% *}")"
-    [[ -z "$c" ]] && continue
-    cdir="$caskroom/$c"
-    [[ -d "$cdir" ]] || continue
-    ver="$(ls -1t "$cdir" 2>/dev/null | head -n 1 || true)"
-    [[ -z "$ver" ]] && continue
-    while IFS= read -r ap; do
-      name="$(basename "$ap")"
-      name="${name%.app}"
-      if pgrep -qf "${name}.app/Contents/MacOS" 2>/dev/null; then
-        log "Homebrew: WARNING: '$name' (cask '$c') appears to be running; quit it before the upgrade to avoid a broken app until relaunch."
-      fi
-    done < <(find "$cdir/$ver" -maxdepth 3 -type d -name "*.app" 2>/dev/null)
-  done <<< "$list"
 }
 
 cask_receipt_path() {
@@ -483,25 +635,31 @@ ver_drift_comparable() {
 }
 
 cask_has_version_drift() {
-  local cask="$1"
+  # During post-repair verification an unreadable or absent app is unresolved.
+  local cask="$1" verify="${2:-0}"
   local receipt cask_ver app_names app_name app_path local_ver found
 
   receipt="$(cask_receipt_path "$cask")"
   cask_ver="$(cask_receipt_version "$receipt")"
-  [[ -z "${cask_ver//[[:space:]]/}" ]] && return 1
-
   app_names="$(cask_receipt_app_names "$receipt")"
-  [[ -z "${app_names//[[:space:]]/}" ]] && return 1
+  if [[ -z "$cask_ver" || -z "$app_names" ]]; then
+    [[ "$verify" = 1 ]]
+    return
+  fi
 
   found=0
   while IFS= read -r app_name; do
     [[ -z "$app_name" ]] && continue
     app_path="$(cask_app_target "$cask" "$cask_ver" "$app_name")"
-    [[ -z "$app_path" || ! -d "$app_path" ]] && continue
-
-    local_ver="$(get_app_version "$app_path")"
-    [[ -z "${local_ver//[[:space:]]/}" ]] && continue
-    ver_drift_comparable "$cask_ver" "$local_ver" || continue
+    local_ver=""
+    if [[ -d "$app_path" ]]; then local_ver="$(get_app_version "$app_path")"; fi
+    if ! ver_drift_comparable "$cask_ver" "$local_ver"; then
+      if [[ "$verify" = 1 ]]; then
+        log "Homebrew: cannot verify $app_name after reinstall."
+        return 0
+      fi
+      continue
+    fi
 
     if ver_gt "$cask_ver" "$local_ver"; then
       log "Homebrew: CASK-DRIFT $cask app=$app_name cask=$cask_ver bundle=$local_ver path=$app_path"
@@ -519,15 +677,22 @@ cask_has_running_app() {
   receipt="$(cask_receipt_path "$cask")"
   cask_ver="$(cask_receipt_version "$receipt")"
   app_names="$(cask_receipt_app_names "$receipt")"
+  if [[ -z "$app_names" ]]; then
+    local dir ver
+    dir="$(brew_prefix)/Caskroom/$cask"
+    ver="$(cask_latest_version_dir "$dir")"
+    if [[ -n "$ver" ]]; then
+      app_names="$(find "$dir/$ver" -maxdepth 3 -name '*.app' -exec basename {} \; 2>/dev/null)"
+    fi
+  fi
   running=1
 
   while IFS= read -r app_name; do
     [[ -z "$app_name" ]] && continue
     app_path="$(cask_app_target "$cask" "$cask_ver" "$app_name")"
-    [[ -z "$app_path" ]] && continue
-    app_base="$(basename "$app_path")"
-    if pgrep -qf "${app_base}/Contents/MacOS" 2>/dev/null; then
-      log "Homebrew: CASK-DRIFT repair skipped for '$cask' because '$app_base' appears to be running."
+    app_base="$(basename "${app_path:-$app_name}")"
+    if app_is_running "$app_base"; then
+      COMPACT=0 log "Homebrew: WARNING: '$cask' app '$app_base' appears to be running."
       running=0
     fi
   done <<< "$app_names"
@@ -545,7 +710,7 @@ restore_staged_cask_apps() {
       if mv "$backup" "$original" 2>/dev/null; then
         log "Homebrew: restored staged app '$original' after failed repair."
       else
-        log "Homebrew: WARNING: could not restore staged app '$backup' to '$original'."
+        COMPACT=0 log "Homebrew: WARNING: could not restore staged app '$backup' to '$original'."
       fi
     elif [[ -d "$backup" ]]; then
       log "Homebrew: staged app remains at '$backup'."
@@ -569,14 +734,14 @@ stage_unwritable_cask_apps() {
     if [[ ! -w "$app_path" ]]; then
       app_parent="$(dirname "$app_path")"
       if [[ ! -w "$app_parent" ]]; then
-        log "Homebrew: CASK-DRIFT repair skipped for '$cask' because '$app_path' is not movable without sudo."
+        COMPACT=0 log "Homebrew: WARNING: '$cask' app '$app_path' is not movable without sudo."
         restore_staged_cask_apps "$staged"
         return 1
       fi
 
       trash="${HOME}/.Trash"
       if ! mkdir -p "$trash" 2>/dev/null; then
-        log "Homebrew: CASK-DRIFT repair skipped for '$cask' because '$trash' could not be created."
+        COMPACT=0 log "Homebrew: WARNING: '$cask' app '$trash' could not be created."
         restore_staged_cask_apps "$staged"
         return 1
       fi
@@ -592,7 +757,7 @@ stage_unwritable_cask_apps() {
         log "Homebrew: staged unwritable app '$app_path' at '$backup' before repair."
         staged="${staged}${backup}|${app_path}"$'\n'
       else
-        log "Homebrew: CASK-DRIFT repair skipped for '$cask' because '$app_path' could not be moved without sudo."
+        COMPACT=0 log "Homebrew: WARNING: '$cask' app '$app_path' could not be moved without sudo."
         restore_staged_cask_apps "$staged"
         return 1
       fi
@@ -610,7 +775,10 @@ check_cask_drift() {
   fi
 
   local casks cask any_unrepaired=0
-  casks="$(brew list --cask 2>/dev/null || true)"
+  if ! casks="$(query brew list --cask)"; then
+    record brew "brew list --cask" failed
+    return 1
+  fi
   if [[ -z "${casks//[[:space:]]/}" ]]; then
     log "Homebrew: no installed casks found for drift check."
     return 0
@@ -623,51 +791,42 @@ check_cask_drift() {
     cask="$(trim "$cask")"
     [[ -z "$cask" ]] && continue
 
+    if csv_has "$EXCLUDE_CASKS" "${cask##*/}"; then continue; fi
     if cask_has_version_drift "$cask"; then
       CASK_DRIFT_DETECTED=$((CASK_DRIFT_DETECTED + 1))
 
-      if [[ "$REPAIR_CASK_DRIFT" -ne 1 ]]; then
+      if [[ "$REPAIR_CASK_DRIFT" -ne 1 || "$CHECK_ONLY" = 1 ]]; then
+        record drift "$cask" pending "" "" "repair available"
         log "Homebrew: CASK-DRIFT repair available for '$cask'; rerun with --repair-cask-drift to reinstall this cask."
         any_unrepaired=1
         continue
       fi
 
       if cask_has_running_app "$cask"; then
-        CASK_DRIFT_FAILED=$((CASK_DRIFT_FAILED + 1))
+        record drift "$cask" skipped "" "" running
         any_unrepaired=1
         continue
       fi
 
       if [[ "$DRY_RUN" -eq 1 ]]; then
+        record drift "$cask" pending "" "" repair
         log "Homebrew: DRY-RUN: would repair cask drift with: brew reinstall --cask --force --no-ask $cask"
         any_unrepaired=1
         continue
       fi
 
       STAGED_CASK_APP_BACKUPS=""
-      if ! stage_unwritable_cask_apps "$cask"; then
-        CASK_DRIFT_FAILED=$((CASK_DRIFT_FAILED + 1))
-        any_unrepaired=1
-        continue
-      fi
-
-      if run_cmd "Homebrew: repair cask drift for '$cask'" brew reinstall --cask --force --no-ask "$cask"; then
-        if cask_has_version_drift "$cask"; then
-          log "Homebrew: CASK-DRIFT repair did not resolve '$cask'."
-          restore_staged_cask_apps "$STAGED_CASK_APP_BACKUPS"
-          CASK_DRIFT_FAILED=$((CASK_DRIFT_FAILED + 1))
-          any_unrepaired=1
-        else
-          log "Homebrew: CASK-DRIFT repaired '$cask'."
-          restore_staged_cask_apps "$STAGED_CASK_APP_BACKUPS"
-          CASK_DRIFT_REPAIRED=$((CASK_DRIFT_REPAIRED + 1))
-        fi
+      if stage_unwritable_cask_apps "$cask" &&
+          run_cmd "Homebrew: repair cask drift for '$cask'" brew reinstall --cask --force --no-ask "$cask" &&
+          ! cask_has_version_drift "$cask" 1; then
+        record drift "$cask" updated "" "" repaired
+        CASK_DRIFT_REPAIRED=$((CASK_DRIFT_REPAIRED + 1))
       else
-        log "Homebrew: CASK-DRIFT repair failed for '$cask'."
-        restore_staged_cask_apps "$STAGED_CASK_APP_BACKUPS"
+        record drift "$cask" failed "" "" "repair failed"
         CASK_DRIFT_FAILED=$((CASK_DRIFT_FAILED + 1))
         any_unrepaired=1
       fi
+      restore_staged_cask_apps "$STAGED_CASK_APP_BACKUPS"
     fi
   done <<< "$casks"
 
@@ -720,90 +879,112 @@ brew_ensure_casks_step() {
     return 0
   fi
 
-  local IFS=,
   local -a casks
-  read -r -a casks <<< "$csv"
+  IFS=, read -r -a casks <<< "$csv"
 
   local cask
   for cask in "${casks[@]}"; do
     cask="$(trim "$cask")"
     [[ -z "$cask" ]] && continue
 
+    if csv_has "$EXCLUDE_CASKS" "${cask##*/}"; then
+      log "Homebrew: not ensuring excluded cask '$cask'."
+      continue
+    fi
     # If already installed, nothing to do.
     if brew list --cask "$cask" >/dev/null 2>&1; then
       log "Homebrew: ensure cask '$cask' -> already installed"
       continue
     fi
 
-    # Try install; if it fails because an app already exists, optionally force.
-    if [[ "$ADOPT_CASKS" -eq 1 ]]; then
-      run_cmd "Homebrew: ensure cask '$cask' (adopt/overwrite if needed)" brew install --cask --force "$cask" || true
+    if [[ "$CHECK_ONLY" = 1 ]]; then
+      record cask "$cask" pending "" "" missing
+      continue
+    fi
+    if [[ "$SKIP_RUNNING" = 1 ]] && cask_has_running_app "${cask##*/}"; then
+      record cask "$cask" skipped "" "" running
+      continue
+    fi
+    local -a adopt=()
+    if [[ "$ADOPT_CASKS" = 1 ]]; then adopt=(--adopt); fi
+    if run_cmd "Homebrew: ensure cask '$cask'" brew install --cask ${adopt[@]+"${adopt[@]}"} "$cask"; then
+      record cask "$cask" updated "" "" install
     else
-      if run_cmd "Homebrew: ensure cask '$cask' (install if missing)" brew install --cask "$cask"; then
-        :
+      record cask "$cask" failed "" "" install
+      if [[ "$ADOPT_CASKS" = 1 ]]; then
+        COMPACT=0 log "Homebrew: To overwrite the existing app instead, run: brew install --cask --force $cask"
       else
-        log "Homebrew: ensure cask '$cask' failed."
-        log "Homebrew: If the app already exists in /Applications, rerun with --adopt-casks to overwrite/adopt it."
+        log "Homebrew: If the app already exists in /Applications, rerun with --adopt-casks to adopt it."
       fi
     fi
   done
 }
 
-brew_upgrade_formulae_one_by_one() {
-  local any_fail=0
-  local f
-
-  local list
-  list="$(brew_outdated_formulae)"
-  if [[ -z "${list//[[:space:]]/}" ]]; then
-    log "Homebrew: no outdated formulae detected."
-    return 0
+brew_upgrade_group() {
+  local kind="$1" flag list line name before after reason i bulk=0 rc=0
+  local args=("--$kind") names=() old=() new=()
+  if [[ "$kind" = cask ]]; then
+    flag="$(brew_greedy_args)"
+    if [[ -n "$flag" ]]; then args+=("$flag"); fi
   fi
-
-  log "Homebrew: upgrading formulae one-by-one (best effort)..."
-  while IFS= read -r f; do
-    f="$(trim "$f")"
-    [[ -z "$f" ]] && continue
-    if run_cmd "Homebrew: brew upgrade $f" brew upgrade "$f"; then
-      :
+  if ! list="$(query brew outdated "${args[@]}" --verbose)"; then
+    record "$kind" "brew outdated" failed
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    name="${line%% *}"
+    before="" after="" reason=""
+    # brew outdated --verbose uses '<' for formulae and '!=' for casks.
+    if [[ "$line" == *" ("*") "* ]]; then
+      before="${line#* (}"
+      before="${before%%)*}"
+      after="${line#*) }"
+      after="${after#* }"
+      after="${after%% \[pinned*}"
+    fi
+    if [[ "$line" == *" [pinned"* ]]; then
+      reason=pinned
+    elif [[ "$kind" = cask ]]; then
+      if csv_has "$EXCLUDE_CASKS" "${name##*/}"; then
+        reason=excluded
+      elif cask_has_running_app "${name##*/}" && [[ "$SKIP_RUNNING" = 1 ]]; then
+        reason=running
+      fi
+    fi
+    if [[ -n "$reason" ]]; then
+      record "$kind" "$name" skipped "$before" "$after" "$reason"
+    elif [[ "$CHECK_ONLY" = 1 ]]; then
+      record "$kind" "$name" pending "$before" "$after"
     else
-      log "Homebrew: FAILED to upgrade formula '$f'"
-      any_fail=1
+      names+=("$name")
+      old+=("$before")
+      new+=("$after")
     fi
   done <<< "$list"
 
-  return "$any_fail"
-}
-
-brew_upgrade_casks_one_by_one() {
-  local any_fail=0
-  local c
-
-  local greedy_flag
-  greedy_flag="$(brew_greedy_args)"
-  local -a greedy_args=()
-  [[ -n "$greedy_flag" ]] && greedy_args=("$greedy_flag")
-
-  local list
-  list="$(brew_outdated_casks)"
-  if [[ -z "${list//[[:space:]]/}" ]]; then
-    log "Homebrew: no outdated casks detected (greedy-mode: $GREEDY_MODE)."
-    return 0
-  fi
-
-  log "Homebrew: upgrading casks one-by-one (best effort)..."
-  while IFS= read -r c; do
-    c="$(trim "$c")"
-    [[ -z "$c" ]] && continue
-    if run_cmd "Homebrew: brew upgrade --cask ${greedy_flag} $c" brew upgrade --cask ${greedy_args[@]+"${greedy_args[@]}"} "$c"; then
-      :
+  if [[ "$CHECK_ONLY" = 1 ]]; then return 0; fi
+  # Never run an unrestricted cask upgrade with filters, even for an empty list.
+  if [[ "$kind" = formula || ( -z "$EXCLUDE_CASKS" && "$SKIP_RUNNING" = 0 ) ]]; then
+    if run_cmd "Homebrew: upgrade $kind (bulk)" brew upgrade "${args[@]}"; then
+      bulk=1
+    elif [[ "${#names[@]}" = 0 ]]; then
+      record "$kind" "brew upgrade" failed
+      return 1
     else
-      log "Homebrew: FAILED to upgrade cask '$c'"
-      any_fail=1
+      log "Homebrew: bulk upgrade failed; retrying individually."
     fi
-  done <<< "$list"
-
-  return "$any_fail"
+  fi
+  for ((i=0; i<${#names[@]}; i++)); do
+    name="${names[i]}"
+    if [[ "$bulk" = 1 ]] || run_cmd "Homebrew: upgrade $name" brew upgrade "${args[@]}" "$name"; then
+      record "$kind" "$name" updated "${old[i]}" "${new[i]}"
+    else
+      record "$kind" "$name" failed "${old[i]}" "${new[i]}"
+      rc=1
+    fi
+  done
+  return "$rc"
 }
 
 update_brew() {
@@ -812,146 +993,119 @@ update_brew() {
     STATUS_BREW="MISSING"
     return 0
   fi
-
-  local any_fail=0
-  local any_success=0
-
-  run_cmd "Homebrew: brew update" brew update || any_fail=1
-
-  # Optional: install missing items from Brewfile (recommended if you want max coverage via brew)
-  brew_bundle_step || true
-
-  # Optional: ensure/adopt casks explicitly
-  brew_ensure_casks_step || true
-
-  # Upgrade formulae (bulk; fallback one-by-one on failure)
-  if run_cmd "Homebrew: brew upgrade (formulae; bulk)" brew upgrade; then
-    any_success=1
-  else
-    log "Homebrew: bulk formulae upgrade failed; falling back to one-by-one."
-    if brew_upgrade_formulae_one_by_one; then
-      any_success=1
-    else
-      any_fail=1
-    fi
+  local failed_before="$FAILED"
+  STATUS_BREW=OK
+  if [[ "$CHECK_ONLY" = 0 ]]; then
+    run_cmd "Homebrew: brew update" brew update || record brew "brew update" failed
+    brew_bundle_step
+    if [[ "$STATUS_BREW_BUNDLE" = WARN ]]; then record brew "brew bundle" failed; fi
   fi
-
-  # Upgrade casks (bulk; fallback one-by-one on failure)
-  warn_running_cask_apps || true
-
-  local greedy_flag
-  greedy_flag="$(brew_greedy_args)"
-  local -a greedy_args=()
-  [[ -n "$greedy_flag" ]] && greedy_args=("$greedy_flag")
-
-  if run_cmd "Homebrew: brew upgrade --cask ${greedy_flag} (casks; bulk)" brew upgrade --cask ${greedy_args[@]+"${greedy_args[@]}"}; then
-    any_success=1
-  else
-    log "Homebrew: bulk cask upgrade failed; falling back to one-by-one."
-    if brew_upgrade_casks_one_by_one; then
-      any_success=1
-    else
-      any_fail=1
-    fi
+  brew_ensure_casks_step
+  brew_upgrade_group formula || STATUS_BREW=FAILED
+  brew_upgrade_group cask || STATUS_BREW=FAILED
+  if ! check_cask_drift && [[ "$STATUS_BREW" = OK ]]; then STATUS_BREW=WARN; fi
+  if [[ "$CHECK_ONLY" = 0 && "$NO_CLEANUP" = 0 ]]; then
+    run_cmd "Homebrew: brew cleanup" brew cleanup || record brew "brew cleanup" failed
   fi
-
-  if check_cask_drift; then
-    :
-  else
-    any_fail=1
-  fi
-
-  run_cmd "Homebrew: brew cleanup" brew cleanup || true
-
-  if [[ "$RUN_BREW_DOCTOR" -eq 1 ]]; then
+  if [[ "$RUN_BREW_DOCTOR" = 1 && "$CHECK_ONLY" = 0 ]]; then
     if run_cmd "Homebrew: brew doctor" brew doctor; then
-      STATUS_BREW_DOCTOR="OK"
+      STATUS_BREW_DOCTOR=OK
     else
-      STATUS_BREW_DOCTOR="WARN"
+      STATUS_BREW_DOCTOR=WARN
     fi
   fi
-
-  if [[ "$any_fail" -eq 0 ]]; then
-    STATUS_BREW="OK"
-  else
-    if [[ "$any_success" -eq 1 ]]; then
-      STATUS_BREW="WARN"
-    else
-      STATUS_BREW="FAILED"
-    fi
-  fi
+  if [[ "$FAILED" -gt "$failed_before" ]]; then STATUS_BREW=FAILED; fi
 }
 
 ########################################
-# 2) npm globals (force @latest for installed top-level globals)
+# 2) npm globals (update outdated top-level globals to @latest)
 ########################################
+npm_outdated_globals() {
+  # Print "name<TAB>current<TAB>latest" for each outdated top-level global.
+  # Exit 1 with valid package data means updates are available.
+  local json rc=0
+  json="$(npm outdated -g --json 2>>"$LOG_FILE")" || rc=$?
+  [[ "$rc" -le 1 && -n "$json" ]] || return 1
+  printf "%s" "$json" | node -e '
+    const data=JSON.parse(require("fs").readFileSync(0,"utf8"));
+    if (!data || Array.isArray(data) || typeof data!=="object" || data.error) process.exit(2);
+    Object.keys(data).sort().forEach(n => {
+      const i=data[n] || {};
+      if (i.current && i.latest && i.current !== i.latest) console.log(n+"\t"+i.current+"\t"+i.latest);
+    });
+  ' 2>>"$LOG_FILE"
+}
+
 update_npm_globals() {
-  if ! have_cmd npm; then
-    log "npm not found. Skipping."
+  if ! have_cmd npm || ! have_cmd node; then
+    log "npm or node not found. Skipping."
     STATUS_NPM="MISSING"
     return 0
   fi
 
-  run_cmd "npm: update npm itself to latest" npm install -g npm@latest || true
-  run_cmd "npm: outdated globals (diagnostic)" npm outdated -g --depth=0 || true
-
-  local globals
-  globals="$(
-    npm ls -g --depth=0 --json 2>/dev/null \
-      | node -e '
-        const fs=require("fs");
-        const data=JSON.parse(fs.readFileSync(0,"utf8"));
-        const deps=(data && data.dependencies) ? data.dependencies : {};
-        Object.keys(deps).sort().forEach(n => console.log(n));
-      ' 2>/dev/null
-  )"
-
-  if [[ -z "${globals//[[:space:]]/}" ]]; then
-    log "npm: could not read global package list (or list is empty)."
+  local outdated
+  if ! outdated="$(query npm_outdated_globals)"; then
+    record npm "npm outdated" failed
     STATUS_NPM="FAILED"
     return 0
   fi
 
-  local pkgs=()
-  local pkg=""
-  while IFS= read -r pkg; do
-    [[ -z "$pkg" ]] && continue
-    case "$pkg" in
-      npm|npx|corepack) continue ;;
-    esac
-    pkgs+=("${pkg}@latest")
-  done <<< "$globals"
-
-  if [[ "${#pkgs[@]}" -eq 0 ]]; then
-    log "npm: no eligible global packages found after filters."
-    STATUS_NPM="OK"
+  local root
+  if [[ -n "$outdated" ]] && { ! root="$(query npm root -g)" || [[ -z "$root" ]]; }; then
+    record npm "npm root" failed "" "" "cannot check linked packages"
+    STATUS_NPM=FAILED
     return 0
   fi
 
-  log "npm: forcing @latest for ${#pkgs[@]} global packages:"
-  for pkg in "${pkgs[@]}"; do log "  - $pkg"; done
-
-  if run_cmd "npm: install -g <all>@latest (bulk)" npm install -g "${pkgs[@]}"; then
-    STATUS_NPM="OK"
-  else
-    log "npm: bulk update failed; retrying one-by-one to isolate failures."
-    local any_fail=0
-    for pkg in "${pkgs[@]}"; do
-      if run_cmd "npm: install -g $pkg" npm install -g "$pkg"; then
-        :
-      else
-        log "npm: FAILED to update $pkg"
-        any_fail=1
-      fi
-    done
-    if [[ "$any_fail" -eq 0 ]]; then
-      STATUS_NPM="OK"
-    else
-      STATUS_NPM="FAILED"
+  local pkgs=() names=() old=() new=()
+  local pkg current latest spec i bulk=0
+  STATUS_NPM=OK
+  while IFS=$'\t' read -r pkg current latest; do
+    [[ -n "$pkg" ]] || continue
+    case "$pkg" in npx|corepack) continue ;; esac
+    if [[ -L "$root/$pkg" ]]; then
+      log "npm: skipping linked package '$pkg'"
+      record npm "$pkg" skipped "$current" "$latest" linked
+      continue
     fi
-  fi
+    spec="$pkg@latest"
+    if [[ "$NO_MAJOR" = 1 ]]; then
+      if [[ "${current%%.*}" != "${latest%%.*}" || ! "$latest" =~ ^[0-9]+\. ]]; then
+        record npm "$pkg" skipped "$current" "$latest" major
+        continue
+      fi
+      spec="$pkg@$latest"
+    fi
+    if [[ "$CHECK_ONLY" = 1 ]]; then
+      record npm "$pkg" pending "$current" "$latest"
+    elif [[ "$pkg" = npm ]]; then
+      if run_cmd "npm: update npm itself" npm install -g "$spec"; then
+        record npm npm updated "$current" "$latest"
+      else
+        record npm npm failed "$current" "$latest"
+        STATUS_NPM=FAILED
+      fi
+    else
+      names+=("$pkg")
+      pkgs+=("$spec")
+      old+=("$current")
+      new+=("$latest")
+    fi
+  done <<< "$outdated"
 
-  if [[ "$RUN_NPM_FUND" -eq 1 ]]; then
+  if [[ "${#pkgs[@]}" -gt 1 ]] && run_cmd "npm: install outdated globals" npm install -g "${pkgs[@]}"; then
+    bulk=1
+  fi
+  for ((i=0; i<${#pkgs[@]}; i++)); do
+    if [[ "$bulk" = 1 ]] || run_cmd "npm: install ${pkgs[i]}" npm install -g "${pkgs[i]}"; then
+      record npm "${names[i]}" updated "${old[i]}" "${new[i]}"
+    else
+      record npm "${names[i]}" failed "${old[i]}" "${new[i]}"
+      STATUS_NPM=FAILED
+    fi
+  done
+
+  if [[ "$RUN_NPM_FUND" -eq 1 && "$CHECK_ONLY" = 0 ]]; then
     run_cmd "npm: npm fund (diagnostic)" npm fund || true
   fi
 }
@@ -964,19 +1118,73 @@ list_mas_apps() {
   local app
   while IFS= read -r app; do
     [[ -d "$app/Contents/_MASReceipt" ]] && printf "%s\n" "$app"
-  done < <(find /Applications "${HOME}/Applications" -maxdepth 1 -type d -name "*.app" 2>/dev/null | sort)
+  done < <(list_apps)
 }
 
-itunes_latest_version() {
-  # $1 = bundle id, $2 = storefront country. Prints latest version or nothing.
-  local json
-  json="$(curl -fsS --max-time 15 "https://itunes.apple.com/lookup?bundleId=${1}&country=${2}" 2>/dev/null || true)"
-  if [[ -z "$json" ]] || printf "%s" "$json" | grep -Eq '"resultCount" *: *0'; then
-    if [[ "$2" != "us" ]]; then
-      json="$(curl -fsS --max-time 15 "https://itunes.apple.com/lookup?bundleId=${1}&country=us" 2>/dev/null || true)"
+itunes_lookup() {
+  # $1 = comma-separated bundle ids, $2 = storefront country.
+  # Prints "bundleId<TAB>version" for each app found.
+  local json tmp count i bid ver
+  json="$(query curl -fsS --max-time 30 "https://itunes.apple.com/lookup?bundleId=${1}&country=${2}")" || return 1
+  [[ -n "$json" ]] || return 1
+  tmp="$(mktemp "${TMPDIR:-/tmp}/update-all-itunes.XXXXXX")" || return 1
+  printf "%s" "$json" > "$tmp"
+  # plutil reads JSON, which is sturdier than matching keys with sed.
+  count="$(plist_raw resultCount "$tmp")"
+  case "$count" in
+    ""|*[!0-9]*) rm -f "$tmp"; return 1 ;;
+  esac
+  if [[ "$(plist_raw results "$tmp")" != "$count" ]]; then rm -f "$tmp"; return 1; fi
+  i=0
+  while [[ "$i" -lt "$count" ]]; do
+    bid="$(plist_raw "results.$i.bundleId" "$tmp")"
+    ver="$(plist_raw "results.$i.version" "$tmp")"
+    if [[ -z "$bid" || -z "$ver" ]]; then rm -f "$tmp"; return 1; fi
+    printf "%s\t%s\n" "$bid" "$ver"
+    i=$((i + 1))
+  done
+  rm -f "$tmp"
+}
+
+itunes_lookup_chunked() {
+  # $1 = newline-separated bundle ids, $2 = storefront country.
+  # The lookup API accepts many comma-separated ids per request; use chunks of 50.
+  local id csv="" n=0
+  while IFS= read -r id; do
+    [[ -z "$id" ]] && continue
+    csv="${csv:+$csv,}$id"
+    n=$((n + 1))
+    if [[ "$n" -eq 50 ]]; then
+      itunes_lookup "$csv" "$2" || return 1
+      sleep 0.3  # be polite to the lookup API
+      csv=""
+      n=0
+    fi
+  done <<< "$1"
+  if [[ -n "$csv" ]]; then itunes_lookup "$csv" "$2" || return 1; fi
+  return 0
+}
+
+tsv_lookup() {
+  # $1 = "key<TAB>value" lines, $2 = key (case-insensitive). Prints the value.
+  printf "%s\n" "$1" | awk -F'\t' -v k="$2" 'tolower($1) == tolower(k) { print $2; exit }'
+}
+
+itunes_latest_versions() {
+  # $1 = newline-separated bundle ids, $2 = storefront country.
+  # Prints "bundleId<TAB>version"; ids missing from the storefront are retried in 'us'.
+  local found missing="" id
+  found="$(itunes_lookup_chunked "$1" "$2")" || return 1
+  if [[ "$2" != "us" ]]; then
+    while IFS= read -r id; do
+      [[ -z "$id" ]] && continue
+      [[ -z "$(tsv_lookup "$found" "$id")" ]] && missing="${missing}${id}"$'\n'
+    done <<< "$1"
+    if [[ -n "$missing" ]]; then
+      found="${found}"$'\n'"$(itunes_lookup_chunked "$missing" us)" || return 1
     fi
   fi
-  printf "%s" "$json" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' | head -n 1
+  printf "%s\n" "$found"
 }
 
 update_mas() {
@@ -1006,8 +1214,20 @@ update_mas() {
   country="$(appstore_country)"
   log "App Store: storefront country: $country"
 
-  local app name bid local_ver remote_ver
-  local checked=0 outdated=0 notfound=0 stale_lookup=0
+  local app name bid local_ver remote_ver ids="" latest
+  while IFS= read -r app; do
+    [[ -z "$app" ]] && continue
+    bid="$(get_bundle_id "$app")"
+    [[ -n "$bid" ]] && ids="${ids}${bid}"$'\n'
+  done <<< "$mas_apps"
+  if ! latest="$(itunes_latest_versions "$ids" "$country")"; then
+    log "App Store: lookup failed (network error or invalid response)."
+    STATUS_MAS="FAILED"
+    record app_store "iTunes Lookup" failed "" "" "lookup failed"
+    return 0
+  fi
+
+  local checked=0 outdated=0 notfound=0 stale_lookup=0 not_comparable=0
   while IFS= read -r app; do
     [[ -z "$app" ]] && continue
     name="$(basename "$app")"
@@ -1016,26 +1236,32 @@ update_mas() {
     local_ver="$(get_app_version "$app")"
     [[ -z "$bid" ]] && continue
 
-    remote_ver="$(itunes_latest_version "$bid" "$country")"
+    remote_ver="$(tsv_lookup "$latest" "$bid")"
     checked=$((checked + 1))
     if [[ -z "$remote_ver" ]]; then
       log "App Store: ?          $name ($bid) local=$local_ver — not found in storefront (delisted or region-locked)"
+      record app_store "$name" unknown "$local_ver" "" "not found"
       notfound=$((notfound + 1))
+    elif ! ver_comparable "$remote_ver" "$local_ver"; then
+      log "App Store: ?          $name local=${local_ver:-?} lookup=$remote_ver — version formats not comparable; check the App Store."
+      record app_store "$name" unknown "$local_ver" "$remote_ver" "incomparable"
+      not_comparable=$((not_comparable + 1))
     elif ver_gt "$remote_ver" "$local_ver"; then
       log "App Store: OUTDATED   $name local=$local_ver latest=$remote_ver"
+      record app_store "$name" pending "$local_ver" "$remote_ver"
       outdated=$((outdated + 1))
-    elif ver_comparable "$local_ver" "$remote_ver" && ver_gt "$local_ver" "$remote_ver"; then
+    elif ver_gt "$local_ver" "$remote_ver"; then
       log "App Store: STALE-LOOKUP $name local=$local_ver lookup=$remote_ver — iTunes Lookup is behind the installed version"
+      record app_store "$name" unknown "$local_ver" "$remote_ver" "stale lookup"
       stale_lookup=$((stale_lookup + 1))
     else
       log "App Store: up-to-date $name ($local_ver)"
     fi
-    sleep 0.3  # be polite to the lookup API
   done <<< "$mas_apps"
 
   MAS_OUTDATED_COUNT="$outdated"
   APPSTORE_STALE_LOOKUP_COUNT="$stale_lookup"
-  log "App Store: $checked checked, $outdated outdated, $notfound not found, $stale_lookup stale lookup."
+  log "App Store: $checked checked, $outdated outdated, $notfound not found, $stale_lookup stale lookup, $not_comparable not comparable."
 
   local auto_upd
   auto_upd="$(defaults read com.apple.commerce AutoUpdate 2>/dev/null || true)"
@@ -1044,7 +1270,7 @@ update_mas() {
   fi
 
   if [[ "$outdated" -gt 0 ]]; then
-    if [[ "$OPEN_APPSTORE" -eq 1 ]]; then
+    if [[ "$OPEN_APPSTORE" -eq 1 && "$CHECK_ONLY" = 0 ]]; then
       run_cmd "App Store: opening the Updates page" open "macappstore://showUpdatesPage" || true
     else
       log "App Store: to install updates, rerun with --open-appstore or run: open 'macappstore://showUpdatesPage'"
@@ -1052,7 +1278,7 @@ update_mas() {
   fi
 
   # Cross-check with mas when present (informational only; do not install with it).
-  if have_cmd mas; then
+  if [[ "$CHECK_ONLY" = 0 ]] && have_cmd mas; then
     run_cmd "mas: outdated (cross-check; may be unreliable on recent macOS)" mas outdated || true
   fi
 
@@ -1078,35 +1304,79 @@ sparkle_feed_url() {
   printf "%s" "$(trim "$feed")"
 }
 
+appcast_items() {
+  # Read a Sparkle appcast on stdin and print "shortVersionString|version" for
+  # each <item> that is on the default channel (no sparkle:channel, i.e. not a
+  # beta) and whose sparkle:minimumSystemVersion is not newer than $1 (the
+  # running macOS; empty = don't filter). Fields come from <sparkle:NAME>
+  # elements or sparkle:NAME="" attributes.
+  awk -v macos="$1" '
+    function grab(s, name,   n, v) {
+      n = length(name)
+      v = ""
+      if (match(s, "<sparkle:" name ">[^<]*<"))
+        v = substr(s, RSTART + n + 10, RLENGTH - n - 11)
+      else if (match(s, "sparkle:" name "=\"[^\"]*\""))
+        v = substr(s, RSTART + n + 10, RLENGTH - n - 11)
+      gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", v)
+      return v
+    }
+    function newer(a, b,   x, y, i, n, m) {
+      # 1 if dotted numeric version a > b; non-numeric versions never compare newer.
+      if (a !~ /^[0-9]+(\.[0-9]+)*$/ || b !~ /^[0-9]+(\.[0-9]+)*$/) return 0
+      n = split(a, x, "."); m = split(b, y, ".")
+      for (i = 1; i <= (n > m ? n : m); i++) {
+        if (x[i] + 0 > y[i] + 0) return 1
+        if (x[i] + 0 < y[i] + 0) return 0
+      }
+      return 0
+    }
+    function emit(it) {
+      sub(/<\/item>.*/, "", it)
+      if (grab(it, "channel") != "") return
+      if (macos != "" && newer(grab(it, "minimumSystemVersion"), macos)) return
+      printf "%s|%s\n", grab(it, "shortVersionString"), grab(it, "version")
+    }
+    # Buffer one item at a time (feeds can be large); a line may hold several items.
+    {
+      n = split($0, parts, "<item[ >]")
+      if (started) cur = cur " " parts[1]
+      for (i = 2; i <= n; i++) {
+        if (started) emit(cur)
+        cur = parts[i]
+        started = 1
+      }
+    }
+    END { if (started) emit(cur) }'
+}
+
 appcast_latest_version() {
   # Fetch a Sparkle appcast and print the highest sparkle:shortVersionString
-  # (fallback: sparkle:version). Entries are not guaranteed newest-first.
-  local xml versions
-  xml="$(curl -fsSL --max-time 15 "$1" 2>/dev/null || true)"
+  # (fallback: sparkle:version) among the items appcast_items keeps.
+  # Entries are not guaranteed newest-first.
+  local xml short build shorts="" builds="" versions
+  xml="$(query curl -fsSL --max-time 15 "$1" || true)"
   [[ -z "$xml" ]] && return 0
 
-  versions="$(printf "%s" "$xml" \
-    | grep -oE 'sparkle:shortVersionString="[^"]+"|<sparkle:shortVersionString>[^<]+<' \
-    | sed -e 's/sparkle:shortVersionString="//' -e 's/"$//' -e 's/<sparkle:shortVersionString>//' -e 's/<$//' \
-    || true)"
-  if [[ -z "${versions//[[:space:]]/}" ]]; then
-    versions="$(printf "%s" "$xml" \
-      | grep -oE 'sparkle:version="[^"]+"|<sparkle:version>[^<]+<' \
-      | sed -e 's/sparkle:version="//' -e 's/"$//' -e 's/<sparkle:version>//' -e 's/<$//' \
-      || true)"
-  fi
+  while IFS='|' read -r short build; do
+    [[ -n "$short" ]] && shorts="${shorts}${short}"$'\n'
+    [[ -n "$build" ]] && builds="${builds}${build}"$'\n'
+  done < <(printf "%s\n" "$xml" | appcast_items "$MACOS_VERSION")
+
+  versions="$shorts"
+  [[ -z "${versions//[[:space:]]/}" ]] && versions="$builds"
   [[ -z "${versions//[[:space:]]/}" ]] && return 0
 
   # Prefer stable-looking versions: drop prerelease markers and entries with
   # whitespace, unless that would leave nothing.
   local stable
-  stable="$(printf "%s\n" "$versions" \
+  stable="$(printf "%s" "$versions" \
     | grep -ivE 'beta|alpha|daily|nightly|preview|-rc' \
     | grep -vE '[[:space:]]' \
     || true)"
   [[ -n "${stable//[[:space:]]/}" ]] && versions="$stable"
 
-  printf "%s\n" "$versions" | sort -V | tail -n 1
+  printf "%s" "$versions" | sort -V | tail -n 1
 }
 
 check_self_updaters() {
@@ -1138,6 +1408,7 @@ check_self_updaters() {
 
     if [[ "$kind" == "squirrel" ]]; then
       log "Self-updaters: UNKNOWN    $name ($local_ver) — Squirrel/Electron updater; open the app to update."
+      record selfupdate "$name" unknown "$local_ver" "" "open to check"
       unknown=$((unknown + 1))
       continue
     fi
@@ -1145,6 +1416,7 @@ check_self_updaters() {
     feed="$(sparkle_feed_url "$app" "$bid")"
     if [[ -z "$feed" ]]; then
       log "Self-updaters: UNKNOWN    $name ($local_ver) — no discoverable Sparkle feed; open the app to update."
+      record selfupdate "$name" unknown "$local_ver" "" "open to check"
       unknown=$((unknown + 1))
       continue
     fi
@@ -1158,26 +1430,30 @@ check_self_updaters() {
     checked=$((checked + 1))
     if [[ -z "$remote_ver" ]]; then
       log "Self-updaters: ?          $name ($local_ver) — could not read appcast: $feed"
+      record selfupdate "$name" unknown "$local_ver" "" "unreadable feed"
       unknown=$((unknown + 1))
     elif ! ver_comparable "$remote_ver" "$local_ver"; then
       log "Self-updaters: ?          $name local=$local_ver feed=$remote_ver — version formats not comparable; open the app to check."
+      record selfupdate "$name" unknown "$local_ver" "" "open to check"
       unknown=$((unknown + 1))
     elif ver_gt "$remote_ver" "$local_ver"; then
       log "Self-updaters: OUTDATED   $name local=$local_ver latest=$remote_ver — open the app to update."
       outdated=$((outdated + 1))
+      record selfupdate "$name" pending "$local_ver" "$remote_ver"
       outdated_apps="${outdated_apps}${app}"$'\n'
     else
       log "Self-updaters: up-to-date $name ($local_ver)"
     fi
-  done < <(find /Applications "${HOME}/Applications" -maxdepth 1 -type d -name "*.app" 2>/dev/null | sort)
+  done < <(list_apps)
 
   SELF_OUTDATED_COUNT="$outdated"
   SELF_UNKNOWN_COUNT="$unknown"
   log "Self-updaters: $checked checked, $outdated outdated, $unknown need the app opened to check/update."
 
-  if [[ "$OPEN_SELF_UPDATERS" -eq 1 && "$DRY_RUN" -eq 0 && -n "${outdated_apps//[[:space:]]/}" ]]; then
+  if [[ "$OPEN_SELF_UPDATERS" -eq 1 && "$CHECK_ONLY" = 0 && "$DRY_RUN" -eq 0 && -n "${outdated_apps//[[:space:]]/}" ]]; then
     while IFS= read -r app; do
       [[ -z "$app" ]] && continue
+      if [[ "$SKIP_RUNNING" = 1 ]] && app_is_running "${app##*/}"; then continue; fi
       run_cmd "Self-updaters: opening $(basename "$app") so its updater can run" open "$app" || true
     done <<< "$outdated_apps"
   fi
@@ -1206,7 +1482,13 @@ get_app_version() {
 }
 
 brew_prefix() {
-  brew --prefix 2>/dev/null || true
+  # Callers use $(brew_prefix), i.e. a subshell, so the value is cached in
+  # BREW_PREFIX by main() rather than here.
+  if [[ -n "$BREW_PREFIX" ]]; then
+    printf "%s" "$BREW_PREFIX"
+  else
+    brew --prefix 2>/dev/null || true
+  fi
 }
 
 build_brew_cask_appnames() {
@@ -1232,13 +1514,12 @@ build_brew_cask_appnames() {
     local cdir="$caskroom/$c"
     [[ -d "$cdir" ]] || continue
 
-    # Pick the most recently modified version dir
     local ver
-    ver="$(ls -1t "$cdir" 2>/dev/null | head -n 1 || true)"
+    ver="$(cask_latest_version_dir "$cdir")"
     [[ -z "$ver" ]] && continue
 
-    # Find .app artifacts under that version
-    find "$cdir/$ver" -maxdepth 3 -type d -name "*.app" 2>/dev/null \
+    # Caskroom commonly links to bundles in /Applications.
+    find "$cdir/$ver" -maxdepth 3 \( -type d -o -type l \) -name "*.app" 2>/dev/null \
       | while IFS= read -r ap; do
           local bn
           bn="$(basename "$ap")"
@@ -1269,105 +1550,337 @@ inventory_apps() {
   local unmanaged_count=0
   local suggested_count=0
 
-  local dirs=("/Applications" "${HOME}/Applications")
-  local d
-  for d in "${dirs[@]}"; do
-    [[ -d "$d" ]] || continue
+  # Process substitution keeps the counters in this shell.
+  local app
+  while IFS= read -r app; do
+    [[ -z "$app" ]] && continue
+    local name
+    name="$(basename "$app")"
+    name="${name%.app}"
 
-    # Only top-level .app bundles (process substitution keeps counters in this shell)
-    while IFS= read -r -d '' app; do
-          local name
-          name="$(basename "$app")"
-          name="${name%.app}"
+    local src="UNMANAGED"
+    if [[ -d "$app/Contents/_MASReceipt" ]]; then
+      src="MAS"
+    elif [[ -n "$brew_appnames" ]] && printf "%s\n" "$brew_appnames" | grep -Fxq "$name"; then
+      src="BREW-CASK"
+    elif [[ -d "$app/Contents/Frameworks/Sparkle.framework" || -d "$app/Contents/Frameworks/Squirrel.framework" ]]; then
+      src="SELF-UPDATER"
+    fi
 
-          local src="UNMANAGED"
-          if [[ -d "$app/Contents/_MASReceipt" ]]; then
-            src="MAS"
-          elif [[ -n "$brew_appnames" ]] && printf "%s\n" "$brew_appnames" | grep -Fxq "$name"; then
-            src="BREW-CASK"
-          elif [[ -d "$app/Contents/Frameworks/Sparkle.framework" || -d "$app/Contents/Frameworks/Squirrel.framework" ]]; then
-            src="SELF-UPDATER"
+    local ver
+    ver="$(get_app_version "$app")"
+    [[ -z "$ver" ]] && ver="?"
+
+    log "Inventory: $src | $name | $ver | $app"
+
+    if [[ "$src" == "UNMANAGED" ]]; then
+      unmanaged_count=$((unmanaged_count + 1))
+
+      if [[ "$RUN_SUGGEST_CASKS" -eq 1 && "$suggested_count" -lt "$SUGGEST_LIMIT" && -n "$(trim "${name}")" && -n "$(trim "${name// /}")" ]]; then
+        if have_cmd brew; then
+          # Best-effort: query brew search
+          local q="$name"
+          local res
+          res="$(brew search --cask "$q" 2>/dev/null | head -n 20 || true)"
+          if [[ -n "${res//[[:space:]]/}" ]]; then
+            log "Inventory: suggest cask(s) for '$name':"
+            printf "%s\n" "$res" | while IFS= read -r line; do
+              line="$(trim "$line")"
+              [[ -n "$line" ]] && log "  - $line"
+            done
+          else
+            log "Inventory: no obvious cask match for '$name' via brew search."
           fi
-
-          local ver
-          ver="$(get_app_version "$app")"
-          [[ -z "$ver" ]] && ver="?"
-
-          log "Inventory: $src | $name | $ver | $app"
-
-          if [[ "$src" == "UNMANAGED" ]]; then
-            unmanaged_count=$((unmanaged_count + 1))
-
-            if [[ "$RUN_SUGGEST_CASKS" -eq 1 && "$suggested_count" -lt "$SUGGEST_LIMIT" && -n "$(trim "${name}")" && -n "$(trim "${name// /}")" ]]; then
-              if have_cmd brew; then
-                # Best-effort: query brew search
-                local q="$name"
-                local res
-                res="$(brew search --cask "$q" 2>/dev/null | head -n 20 || true)"
-                if [[ -n "${res//[[:space:]]/}" ]]; then
-                  log "Inventory: suggest cask(s) for '$name':"
-                  printf "%s\n" "$res" | while IFS= read -r line; do
-                    line="$(trim "$line")"
-                    [[ -n "$line" ]] && log "  - $line"
-                  done
-                else
-                  log "Inventory: no obvious cask match for '$name' via brew search."
-                fi
-                suggested_count=$((suggested_count + 1))
-              fi
-            fi
-          fi
-        done < <(find "$d" -maxdepth 1 -type d -name "*.app" -print0 2>/dev/null)
-  done
+          suggested_count=$((suggested_count + 1))
+        fi
+      fi
+    fi
+  done < <(list_apps)
 
   log "Inventory: $unmanaged_count unmanaged app(s) found."
   STATUS_INVENTORY="OK"
 }
 
 ########################################
-# Run all sections
+# 6) macOS system updates (opt-in; check-only)
 ########################################
-if section_enabled brew; then update_brew; fi
-if section_enabled npm; then update_npm_globals; fi
-if section_enabled mas; then update_mas; fi
-if section_enabled selfupdate; then check_self_updaters; fi
-if section_enabled inventory; then inventory_apps; fi
+check_macos_updates() {
+  hr
+  log "macOS: checking for system updates (softwareupdate --list; check-only)"
+  if ! have_cmd softwareupdate; then
+    log "softwareupdate not found. Skipping."
+    STATUS_MACOS="MISSING"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "macOS: DRY-RUN: would run 'softwareupdate --list'."
+    STATUS_MACOS="OK"
+    return 0
+  fi
+
+  # Never 'softwareupdate --install': it needs sudo and may restart the Mac.
+  local out rc=0 line count=0
+  out="$(query softwareupdate --list)" || rc=$?
+  printf "%s\n" "$out" >> "$LOG_FILE"
+  if [[ "$rc" -ne 0 ]]; then
+    log "macOS: 'softwareupdate --list' failed (exit $rc)."
+    record macos softwareupdate failed
+    STATUS_MACOS="FAILED"
+    return 0
+  fi
+
+  while IFS= read -r line; do
+    line="$(trim "$line")"
+    case "$line" in
+      "* "*)
+        line="${line#\* }"
+        record macos "${line#Label: }" pending
+        log "macOS: UPDATE     ${line#Label: }"
+        count=$((count + 1))
+        ;;
+    esac
+  done <<< "$out"
+
+  MACOS_UPDATES_COUNT="$count"
+  log "macOS: $count update(s) available."
+  if [[ "$count" -gt 0 ]]; then
+    if [[ "$OPEN_SOFTWARE_UPDATE" -eq 1 && "$CHECK_ONLY" = 0 ]]; then
+      run_cmd "macOS: opening System Settings > Software Update" open "x-apple.systempreferences:com.apple.Software-Update-Settings.extension" || true
+    else
+      log "macOS: to install, open System Settings > Software Update (or rerun with --open-software-update)."
+    fi
+  fi
+  STATUS_MACOS="OK"
+}
+
+########################################
+# 7) Optional tool managers
+########################################
+tool_query() {
+  local out rc=0
+  out="$("$@")" || rc=$?
+  case "$1:$rc" in
+    *:0|rustup:100) ;;
+    pnpm:1) [[ -n "$out" ]] || return 1 ;;
+    *) return "$rc" ;;
+  esac
+  printf '%s' "$out"
+}
+
+run_tool_upgrade() {
+  local var="$1" tool="$2" desc="$3" st=OK out name old op new rest
+  shift 3
+  local section
+  section="$(printf '%s' "${var#STATUS_}" | tr '[:upper:]' '[:lower:]')"
+  if ! have_cmd "$tool" ||
+      { [[ "$section" = omz ]] && [[ ! -f "${ZSH:-$HOME/.oh-my-zsh}/tools/upgrade.sh" ]]; } ||
+      { [[ "$section" = fish ]] && ! fish -c 'type -q fisher'; }; then
+    st=MISSING
+  elif [[ "$CHECK_ONLY" = 1 || "$section" = macports ]]; then
+    case "$section" in
+      macports) set -- port outdated ;;
+      uv) set -- uv tool list --outdated ;;
+      rustup) set -- rustup check ;;
+      pnpm) set -- pnpm outdated -g ;;
+      mise) set -- mise outdated ;;
+      *)
+        record "$section" "$desc" skipped "" "" "no check-only command"
+        printf -v "$var" '%s' SKIPPED
+        return 0 ;;
+    esac
+    if [[ "$DRY_RUN" = 1 ]]; then
+      log "DRY-RUN: $*"
+    elif out="$(query tool_query "$@")"; then
+      if [[ -n "$out" ]]; then log "$out"; fi
+      if [[ "$section" = macports ]]; then
+        while read -r name old op new rest; do
+          if [[ "$op" = '<' ]]; then record macports "$name" pending "$old" "$new" "$rest"; fi
+        done <<< "$out"
+      elif [[ -n "$out" ]]; then
+        record "$section" "$tool" checked "" "" "$out"
+      fi
+    else
+      st=FAILED
+      record "$section" "$*" failed
+    fi
+  elif ! run_cmd "$desc" "$@"; then
+    record "$section" "$desc" failed
+    st=FAILED
+  fi
+  printf -v "$var" "%s" "$st"
+}
 
 ########################################
 # Summary + exit code
 ########################################
-END_TS="$(date '+%Y-%m-%d_%H-%M-%S')"
-hr
-log "Finished at $END_TS"
-log "Summary:"
-log "  Homebrew:        $STATUS_BREW"
-log "  brew bundle:     $STATUS_BREW_BUNDLE"
-log "  brew doctor:     $STATUS_BREW_DOCTOR"
-log "  npm globals:     $STATUS_NPM"
-log "  App Store:       $STATUS_MAS (outdated: $MAS_OUTDATED_COUNT, stale lookup: $APPSTORE_STALE_LOOKUP_COUNT)"
-log "  self-updaters:   $STATUS_SELFUPDATE (outdated: $SELF_OUTDATED_COUNT, open-to-update: $SELF_UNKNOWN_COUNT)"
-log "  cask drift:      detected=$CASK_DRIFT_DETECTED repaired=$CASK_DRIFT_REPAIRED failed=$CASK_DRIFT_FAILED"
-log "  inventory:       $STATUS_INVENTORY"
-hr
-log "Full log: $LOG_FILE"
-hr
+json_escape() {
+  case "$1" in
+    *[[:cntrl:]]*|*\"*|*\\*)
+      printf "%s" "$1" | LC_ALL=C tr '[:cntrl:]' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
-if [[ "$JSON_OUTPUT" -eq 1 ]]; then
-  printf '{"brew":"%s","brew_bundle":"%s","brew_doctor":"%s","npm":"%s","app_store":"%s","self_updaters":"%s","inventory":"%s","app_store_outdated":%d,"app_store_stale_lookup":%d,"self_updaters_outdated":%d,"self_updaters_open_to_update":%d,"cask_drift_detected":%d,"cask_drift_repaired":%d,"cask_drift_failed":%d,"log_file":"%s"}\n' \
-    "$STATUS_BREW" "$STATUS_BREW_BUNDLE" "$STATUS_BREW_DOCTOR" "$STATUS_NPM" "$STATUS_MAS" "$STATUS_SELFUPDATE" "$STATUS_INVENTORY" \
+record() {
+  local section="$1" name="$2" status="$3" before="${4:-}" after="${5:-}" reason="${6:-}" entry line
+  if [[ "$DRY_RUN" = 1 && "$status" = updated ]]; then status=pending; fi
+  case "$status" in
+    updated) UPDATED=$((UPDATED + 1)) ;;
+    pending) PENDING=$((PENDING + 1)) ;;
+    failed) FAILED=$((FAILED + 1)) ;;
+    skipped) SKIPPED=$((SKIPPED + 1)) ;;
+  esac
+  printf -v entry '{"section":"%s","name":"%s","status":"%s","current":"%s","latest":"%s","reason":"%s"}' \
+    "$section" "$(json_escape "$name")" "$status" "$(json_escape "$before")" "$(json_escape "$after")" "$(json_escape "$reason")"
+  ITEMS="${ITEMS}${ITEMS:+,}$entry"
+  printf -v line '  %-12s %-10s %s' "$section" "$status" "$name"
+  if [[ -n "$after" ]]; then line="$line  ${before:-?} → $after"; fi
+  if [[ -n "$reason" ]]; then line="$line ($reason)"; fi
+  ITEM_LINES="${ITEM_LINES}$line"$'\n'
+}
+
+# Keep history in the same files as the logs so retention applies to both.
+show_history() {
+  local file summary sep=""
+  if [[ "$JSON_OUTPUT" = 1 ]]; then printf '['; fi
+  for file in "$LOG_DIR"/update-all_*.log; do
+    [[ -f "$file" ]] || continue
+    if [[ "$JSON_OUTPUT" = 1 ]]; then
+      summary="$(tail -n 1 "$file")"
+      [[ "$summary" = 'RESULT {'* ]] || continue
+      printf '%s%s' "$sep" "${summary#RESULT }"
+      sep=,
+    else
+      tail -n 2 "$file" | sed -n 's/^HISTORY //p'
+    fi
+  done
+  if [[ "$JSON_OUTPUT" = 1 ]]; then printf ']\n'; fi
+}
+
+# Summary keys are part of the public JSON interface.
+section_statuses() {
+  printf '%s\n' "brew:$STATUS_BREW" "brew_bundle:$STATUS_BREW_BUNDLE" "brew_doctor:$STATUS_BREW_DOCTOR" \
+    "npm:$STATUS_NPM" "app_store:$STATUS_MAS" "self_updaters:$STATUS_SELFUPDATE" "inventory:$STATUS_INVENTORY" \
+    "macos:$STATUS_MACOS" "pipx:$STATUS_PIPX" "uv:$STATUS_UV" "rustup:$STATUS_RUSTUP" \
+    "bun:$STATUS_BUN" "pnpm:$STATUS_PNPM" "mise:$STATUS_MISE" "fish:$STATUS_FISH" \
+    "vscode:$STATUS_VSCODE" "omz:$STATUS_OMZ" "macports:$STATUS_MACPORTS"
+}
+
+exit_code() {
+  if [[ "$(section_statuses)" == *:FAILED* ]]; then printf 1; else printf 0; fi
+}
+
+print_summary() {
+  local key status fields="" mode=update result totals color marker sections=""
+  local duration=$((SECONDS - START_SECONDS))
+  if [[ "$CHECK_ONLY" = 1 ]]; then mode=check; fi
+  if [[ "$DRY_RUN" = 1 ]]; then mode=dry-run; fi
+  COMPACT=0
+  hr
+  log "Summary: macOS App Updater v$VERSION ($mode)"
+  while IFS=: read -r key status; do
+    fields="$fields\"$key\":\"$status\","
+    [[ "$status" != SKIPPED ]] || continue
+    sections="$sections $key=$status"
+    case "$status" in
+      OK) marker=✓; color=32 ;;
+      FAILED) marker=✗; color=31 ;;
+      *) marker=⚠; color=33 ;;
+    esac
+    printf '  %s %s %s\n' "$marker" "$key" "$status" >>"$LOG_FILE"
+    if [[ "$QUIET" = 0 ]]; then
+      if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
+        printf '\033[%sm  %s %-16s %s\033[0m\n' "$color" "$marker" "$key" "$status"
+      else
+        printf '  %s %-16s %s\n' "$marker" "$key" "$status"
+      fi
+    fi
+  done < <(section_statuses)
+  if [[ -n "$ITEM_LINES" ]]; then log "${ITEM_LINES%$'\n'}"; fi
+  totals="$UPDATED updated · $PENDING pending · $SKIPPED skipped · $FAILED failed · ${duration}s"
+  log "Tracked items: $totals"
+  log "Full log: $LOG_FILE"
+  printf -v result '{%s"version":"%s","started_at":"%s","mode":"%s","duration_seconds":%d,"exit_code":%d,"updated":%d,"pending":%d,"skipped":%d,"failed":%d,"app_store_outdated":%d,"app_store_stale_lookup":%d,"self_updaters_outdated":%d,"self_updaters_open_to_update":%d,"cask_drift_detected":%d,"cask_drift_repaired":%d,"cask_drift_failed":%d,"macos_updates_available":%d,"log_file":"%s","items":[%s]}' \
+    "$fields" "$VERSION" "$START_TS" "$mode" "$duration" "$(exit_code)" "$UPDATED" "$PENDING" "$SKIPPED" "$FAILED" \
     "$MAS_OUTDATED_COUNT" "$APPSTORE_STALE_LOOKUP_COUNT" "$SELF_OUTDATED_COUNT" "$SELF_UNKNOWN_COUNT" \
-    "$CASK_DRIFT_DETECTED" "$CASK_DRIFT_REPAIRED" "$CASK_DRIFT_FAILED" "$LOG_FILE"
-fi
-
-if [[ "$NOTIFY" -eq 1 ]] && have_cmd osascript; then
-  osascript -e "display notification \"brew: $STATUS_BREW, npm: $STATUS_NPM, App Store outdated: $MAS_OUTDATED_COUNT, cask drift: $CASK_DRIFT_DETECTED\" with title \"update-all finished\"" >/dev/null 2>&1 || true
-fi
-
-EXIT_CODE=0
-for st in "$STATUS_BREW" "$STATUS_NPM" "$STATUS_MAS"; do
-  if [[ "$st" == "FAILED" ]]; then
-    EXIT_CODE=1
+    "$CASK_DRIFT_DETECTED" "$CASK_DRIFT_REPAIRED" "$CASK_DRIFT_FAILED" "$MACOS_UPDATES_COUNT" "$(json_escape "$LOG_FILE")" "$ITEMS"
+  printf 'HISTORY %s %s%s | %s (exit %s)\nRESULT %s\n' "$START_TS" "$mode" "$sections" "$totals" "$(exit_code)" "$result" >>"$LOG_FILE"
+  if [[ "$JSON_OUTPUT" = 1 ]]; then printf '%s\n' "$result" >&3; fi
+  if [[ "$NOTIFY" = 1 && "$DRY_RUN" = 0 ]] && have_cmd osascript; then
+    osascript -e "display notification \"$totals\" with title \"update-all $mode\"" >/dev/null 2>&1 || true
   fi
-done
+}
 
-exit "$EXIT_CODE"
+########################################
+# Main
+########################################
+main() {
+  set -u
+  set -o pipefail
+  # Intentionally not using `set -e`.
+
+  load_config "$@"
+  parse_args ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} "$@"
+
+  if [[ "$SHOW_HISTORY" = 1 ]]; then show_history; return; fi
+  if [[ "$CHECK_ONLY" = 1 || "$DRY_RUN" = 1 ]]; then export HOMEBREW_NO_AUTO_UPDATE=1; fi
+  if [[ "$NO_CLEANUP" = 1 || "$CHECK_ONLY" = 1 || "$DRY_RUN" = 1 ]]; then export HOMEBREW_NO_INSTALL_CLEANUP=1; fi
+  if [[ "$CHECK_ONLY" = 1 && "$DRY_RUN" = 1 ]]; then die_usage "Choose --check-only or --dry-run"; fi
+
+  # With --json, stdout carries only the JSON summary: route all other output
+  # (logs, command passthrough) to stderr and keep the real stdout on fd 3.
+  if [[ "$JSON_OUTPUT" -eq 1 ]]; then
+    exec 3>&1 1>&2
+  fi
+
+  mkdir -p "$LOG_DIR" 2>/dev/null || true
+  if [[ -e "$LOG_FILE" ]]; then LOG_FILE="${LOG_FILE%.log}_$$.log"; fi
+  touch "$LOG_FILE" 2>/dev/null || { printf 'Cannot create log: %s\n' "$LOG_FILE" >&2; exit 1; }
+
+  if [[ "$DRY_RUN" = 0 ]]; then COMPACT=1; fi
+  hr
+  log "$SCRIPT_NAME started at $START_TS"
+  log "Log file: $LOG_FILE"
+  if [[ -n "$CONFIG_FILE" ]]; then COMPACT=0 log "Config file: $CONFIG_FILE"; fi
+  log "Options: check-only=$CHECK_ONLY exclude-casks=$EXCLUDE_CASKS skip-running=$SKIP_RUNNING no-major=$NO_MAJOR no-cleanup=$NO_CLEANUP retry=$RETRIES keep-logs-days=$KEEP_LOGS_DAYS dry-run=$DRY_RUN quiet=$QUIET doctor=$RUN_BREW_DOCTOR fund=$RUN_NPM_FUND bundle=$RUN_BREW_BUNDLE ensure-casks='${ENSURE_CASKS_CSV}' adopt-casks=$ADOPT_CASKS repair-cask-drift=$REPAIR_CASK_DRIFT inventory=$RUN_INVENTORY suggest-casks=$RUN_SUGGEST_CASKS greedy-mode=$GREEDY_MODE self-updaters=$RUN_SELF_UPDATERS only='${ONLY_SECTIONS}' skip='${SKIP_SECTIONS}' with='${WITH_SECTIONS}'"
+  hr
+
+  acquire_lock
+  if [[ "$CHECK_ONLY" = 0 ]]; then prune_old_logs; fi
+
+  # Prevent idle sleep while updates run; caffeinate exits when this script does.
+  if have_cmd caffeinate && [[ "$DRY_RUN" = 0 && "$CHECK_ONLY" = 0 ]]; then
+    caffeinate -i -w $$ &
+    log "caffeinate: preventing idle sleep for the duration of this run."
+  fi
+
+  if { section_enabled brew || [[ "$RUN_INVENTORY" = 1 ]]; } && have_cmd brew; then
+    BREW_PREFIX="$(brew --prefix 2>/dev/null || true)"
+  fi
+  MACOS_VERSION="$(sw_vers -productVersion 2>/dev/null || true)"
+
+  if section_enabled brew; then update_brew; fi
+  if section_enabled npm; then update_npm_globals; fi
+  if section_enabled mas; then update_mas; fi
+  if section_enabled selfupdate; then check_self_updaters; fi
+  if section_enabled inventory; then COMPACT=0 inventory_apps; fi
+  if section_enabled macos; then check_macos_updates; fi
+  if section_enabled pipx; then run_tool_upgrade STATUS_PIPX pipx "pipx: upgrade all packages" pipx upgrade-all; fi
+  if section_enabled uv; then run_tool_upgrade STATUS_UV uv "uv: upgrade all tools" uv tool upgrade --all; fi
+  if section_enabled rustup; then run_tool_upgrade STATUS_RUSTUP rustup "rustup: update toolchains" rustup update; fi
+
+  if section_enabled bun; then run_tool_upgrade STATUS_BUN bun "Bun: upgrade runtime" bun upgrade; fi
+  if section_enabled pnpm; then run_tool_upgrade STATUS_PNPM pnpm "pnpm: update globals" pnpm update -g; fi
+  if section_enabled mise; then run_tool_upgrade STATUS_MISE mise "mise: upgrade tools" mise upgrade; fi
+  if section_enabled fish; then run_tool_upgrade STATUS_FISH fish "Fish: update Fisher plugins" fish -c 'fisher update'; fi
+  if section_enabled vscode; then run_tool_upgrade STATUS_VSCODE code "VS Code: update extensions" code --update-extensions; fi
+  if section_enabled omz; then run_tool_upgrade STATUS_OMZ zsh "Oh My Zsh: upgrade" zsh -f "${ZSH:-$HOME/.oh-my-zsh}/tools/upgrade.sh"; fi
+  if section_enabled macports; then run_tool_upgrade STATUS_MACPORTS port "MacPorts: list outdated ports" port outdated; fi
+
+  print_summary
+  exit "$(exit_code)"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

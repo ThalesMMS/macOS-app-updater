@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <item><title>Build 1203</title><enclosure url="https://example.com/a.zip" sparkle:version="1203" length="1" type="application/octet-stream"/></item>
+    <item><title>Build 1187</title><enclosure url="https://example.com/b.zip" sparkle:version="1187" length="1" type="application/octet-stream"/></item>
+  </channel>
+</rss>
